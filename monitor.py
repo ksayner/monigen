@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 
 import requests
 from bs4 import BeautifulSoup
@@ -26,10 +27,22 @@ HEADERS = {
 }
 
 
-def fetch(url):
-    r = requests.get(url, headers=HEADERS, cookies={"cy": "RUB"}, timeout=30)
-    r.raise_for_status()
-    return r.text
+def fetch_rub_items(url):
+    """Загружает страницу и проверяет, что цены на ней именно в рублях."""
+    seen_units = {}
+    for cookies in ({"cy": "rub"}, {"cy": "RUB"}, {}):
+        r = requests.get(url, headers=HEADERS, cookies=cookies, timeout=30)
+        r.raise_for_status()
+        items = parse(r.text)
+        if not items:
+            continue
+        units = Counter(i["unit"] for i in items)
+        seen_units = dict(units)
+        if units.most_common(1)[0][0] == "₽":
+            return [i for i in items if i["unit"] == "₽"]
+    if not seen_units:
+        raise RuntimeError("Лоты не найдены: возможно, блокировка или изменилась вёрстка")
+    raise RuntimeError(f"Сайт отдаёт цены не в рублях: {seen_units}")
 
 
 def parse(html):
@@ -47,12 +60,16 @@ def parse(html):
             price = float(raw)
         except ValueError:
             continue
+        unit_el = price_el.select_one(".unit")
+        unit_text = unit_el.get_text(strip=True) if unit_el else price_el.get_text()
+        unit = next((u for u in ("₽", "$", "€") if u in unit_text), "?")
         desc = a.select_one(".tc-desc-text")
         seller = a.select_one(".media-user-name")
         items.append(
             {
                 "id": m.group(1),
                 "price": price,
+                "unit": unit,
                 "desc": desc.get_text(" ", strip=True) if desc else "",
                 "seller": seller.get_text(" ", strip=True) if seller else "",
                 "url": a.get("href"),
@@ -135,9 +152,11 @@ def price_range():
 
 
 def main():
-    items = parse(fetch(URL))
-    if not items:
-        print("Лоты не найдены: возможно, блокировка или изменилась вёрстка")
+    try:
+        items = fetch_rub_items(URL)
+    except RuntimeError as e:
+        print(e)
+        send(f"⚠️ {html.escape(str(e))}")
         sys.exit(1)
 
     matching = [i for i in items if MIN_P <= i["price"] <= MAX_P]
