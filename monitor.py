@@ -18,6 +18,8 @@ SEEN_FILE = "seen.json"
 CHUNK = 3800  # лимит Telegram 4096 символов на сообщение
 DESC_LEN = 70  # сколько символов названия лота показывать
 
+TG = requests.Session()  # одно соединение на все сообщения
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
@@ -79,24 +81,39 @@ def parse(html):
 
 
 def send(text):
-    for _ in range(6):
-        r = requests.post(
-            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-            data={
-                "chat_id": TG_CHAT,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": "true",
-            },
-            timeout=30,
-        )
-        if r.status_code == 429:
-            wait = r.json().get("parameters", {}).get("retry_after", 5)
-            time.sleep(wait + 1)
+    """Отправляет сообщение; при сбоях повторяет, а при ошибке разметки шлёт простым текстом."""
+    plain = False
+    for _ in range(8):
+        payload = {"chat_id": TG_CHAT, "disable_web_page_preview": "true"}
+        if plain:
+            payload["text"] = html.unescape(re.sub(r"<[^>]+>", "", text))
+        else:
+            payload["text"] = text
+            payload["parse_mode"] = "HTML"
+        try:
+            r = TG.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                data=payload,
+                timeout=30,
+            )
+        except requests.RequestException as e:
+            print(f"Сетевая ошибка Telegram: {e}")
+            time.sleep(8)
             continue
-        r.raise_for_status()
-        return
-    raise RuntimeError("Telegram не принял сообщение после нескольких попыток")
+        if r.status_code == 200:
+            return True
+        print(f"Telegram {r.status_code}: {r.text[:300]}")
+        if r.status_code == 429:
+            try:
+                wait = r.json().get("parameters", {}).get("retry_after", 5)
+            except ValueError:
+                wait = 5
+            time.sleep(wait + 1)
+        elif r.status_code == 400 and not plain:
+            plain = True
+        else:
+            time.sleep(3)
+    return False
 
 
 DECOR = re.compile(
@@ -141,8 +158,9 @@ def send_list(header, items, with_link=True):
     for n, c in enumerate(chunks, 1):
         if total > 1:
             c += f"\n\n<i>{n}/{total}</i>"
-        send(c)
-        time.sleep(1.2)
+        if not send(c):
+            print(f"Сообщение {n}/{total} не удалось отправить, иду дальше")
+        time.sleep(2)
 
 
 def price_range():
