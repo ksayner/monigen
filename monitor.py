@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -14,7 +15,7 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT = os.environ["TG_CHAT"]
 SEEN_FILE = "seen.json"
 CHUNK = 3800  # лимит Telegram 4096 символов на сообщение
-DESC_LEN = 120  # сколько символов названия лота показывать
+DESC_LEN = 70  # сколько символов названия лота показывать
 
 HEADERS = {
     "User-Agent": (
@@ -64,7 +65,12 @@ def send(text):
     for _ in range(6):
         r = requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-            data={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"},
+            data={
+                "chat_id": TG_CHAT,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": "true",
+            },
             timeout=30,
         )
         if r.status_code == 429:
@@ -76,25 +82,56 @@ def send(text):
     raise RuntimeError("Telegram не принял сообщение после нескольких попыток")
 
 
+DECOR = re.compile(
+    "[\U0001F000-\U0001FAFF\u2190-\u27BF\u2B00-\u2BFF\u3000-\u303F\uFE0F\u200d"
+    "\u2500-\u25FF|~*_=\u2022\u00b7]+"
+)
+
+
+def clean_title(text):
+    text = DECOR.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -—,.")
+    if len(text) > DESC_LEN:
+        text = text[:DESC_LEN].rsplit(" ", 1)[0].rstrip(" -—,.") + "…"
+    return text or "без названия"
+
+
 def fmt_price(p):
-    return f"{p:.2f}".rstrip("0").rstrip(".")
+    return f"{round(p):,}".replace(",", " ")
 
 
-def send_list(header, items, with_link):
+def send_list(header, items, with_link=True):
     items = sorted(items, key=lambda x: x["price"])
-    chunks, cur = [], header
-    for n, i in enumerate(items, 1):
-        line = f"{n}. {fmt_price(i['price'])} ₽ — {i['desc'][:DESC_LEN]}"
-        if with_link:
-            line += f"\n{i['url']}"
-        if len(cur) + len(line) + 1 > CHUNK:
+    width = max(len(fmt_price(i["price"])) for i in items) if items else 1
+    head_len = len(re.sub(r"<[^>]+>", "", header))
+    chunks, cur, cur_len = [], header, head_len
+    for i in items:
+        price = fmt_price(i["price"]).rjust(width)
+        title = clean_title(i["desc"])
+        visible = len(price) + 4 + len(title)
+        line = f"<code>{price} ₽</code>  " + (
+            f'<a href="{html.escape(i["url"], quote=True)}">{html.escape(title, quote=False)}</a>'
+            if with_link and i.get("url")
+            else html.escape(title, quote=False)
+        )
+        if cur_len + visible + 1 > CHUNK:
             chunks.append(cur)
-            cur = ""
+            cur, cur_len = "", 0
         cur += ("\n" if cur else "") + line
+        cur_len += visible + 1
     chunks.append(cur)
-    for c in chunks:
+    total = len(chunks)
+    for n, c in enumerate(chunks, 1):
+        if total > 1:
+            c += f"\n\n<i>{n}/{total}</i>"
         send(c)
         time.sleep(1.2)
+
+
+def price_range():
+    lo = f"{MIN_P:g}" if MIN_P else "0"
+    hi = f"{MAX_P:g}" if MAX_P < 10**9 else "∞"
+    return f"{lo}–{hi} ₽"
 
 
 def main():
@@ -112,12 +149,11 @@ def main():
 
     if first_run:
         send_list(
-            f"Мониторинг запущен. Подходящих лотов: {len(matching)} (по возрастанию цены):",
+            f"<b>Мониторинг запущен</b>\n{len(matching)} лотов · {price_range()}\nпо возрастанию цены\n",
             matching,
-            with_link=False,
         )
     elif new:
-        send_list(f"Новых лотов: {len(new)}", new, with_link=True)
+        send_list(f"<b>Новые лоты: {len(new)}</b>\n", new)
 
     seen = (seen + [i["id"] for i in new])[-5000:]
     json.dump(seen, open(SEEN_FILE, "w"))
