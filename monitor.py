@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import requests
 from bs4 import BeautifulSoup
@@ -12,7 +13,8 @@ MAX_P = float(os.environ.get("MAX_PRICE") or 10**9)
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT = os.environ["TG_CHAT"]
 SEEN_FILE = "seen.json"
-MAX_PER_RUN = 15
+CHUNK = 3800  # лимит Telegram 4096 символов на сообщение
+DESC_LEN = 120  # сколько символов названия лота показывать
 
 HEADERS = {
     "User-Agent": (
@@ -59,11 +61,40 @@ def parse(html):
 
 
 def send(text):
-    requests.post(
-        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-        data={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"},
-        timeout=30,
-    ).raise_for_status()
+    for _ in range(6):
+        r = requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            data={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"},
+            timeout=30,
+        )
+        if r.status_code == 429:
+            wait = r.json().get("parameters", {}).get("retry_after", 5)
+            time.sleep(wait + 1)
+            continue
+        r.raise_for_status()
+        return
+    raise RuntimeError("Telegram не принял сообщение после нескольких попыток")
+
+
+def fmt_price(p):
+    return f"{p:.2f}".rstrip("0").rstrip(".")
+
+
+def send_list(header, items, with_link):
+    items = sorted(items, key=lambda x: x["price"])
+    chunks, cur = [], header
+    for n, i in enumerate(items, 1):
+        line = f"{n}. {fmt_price(i['price'])} ₽ — {i['desc'][:DESC_LEN]}"
+        if with_link:
+            line += f"\n{i['url']}"
+        if len(cur) + len(line) + 1 > CHUNK:
+            chunks.append(cur)
+            cur = ""
+        cur += ("\n" if cur else "") + line
+    chunks.append(cur)
+    for c in chunks:
+        send(c)
+        time.sleep(1.2)
 
 
 def main():
@@ -77,16 +108,18 @@ def main():
     first_run = not os.path.exists(SEEN_FILE)
     seen = [] if first_run else json.load(open(SEEN_FILE))
     seen_set = set(seen)
-
     new = [i for i in matching if i["id"] not in seen_set]
 
     if first_run:
-        send(f"Мониторинг запущен. Сейчас подходящих лотов: {len(matching)}")
-    else:
-        for i in sorted(new, key=lambda x: x["price"])[:MAX_PER_RUN]:
-            send(f"{i['price']:g} ₽ | {i['seller']}\n{i['desc'][:200]}\n{i['url']}")
+        send_list(
+            f"Мониторинг запущен. Подходящих лотов: {len(matching)} (по возрастанию цены):",
+            matching,
+            with_link=False,
+        )
+    elif new:
+        send_list(f"Новых лотов: {len(new)}", new, with_link=True)
 
-    seen = (seen + [i["id"] for i in new])[-3000:]
+    seen = (seen + [i["id"] for i in new])[-5000:]
     json.dump(seen, open(SEEN_FILE, "w"))
     print(f"Всего на странице: {len(items)}, подходит: {len(matching)}, новых: {len(new)}")
 
