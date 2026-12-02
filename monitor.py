@@ -54,7 +54,7 @@ MIN_REVIEWS, MIN_STARS, MIN_AGE_M = 10, 4, 3  # отзывов, звёзд, ме
 # учёт прибыли
 FEE_PERCENT = 10  # комиссия FunPay, % (проверь актуальную и поправь)
 
-CMDS_VERSION = "v3"
+CMDS_VERSION = "v4"
 COMMANDS = [
     ("list", "Список лотов в диапазоне цен"),
     ("find", "Поиск: /find слово ранг"),
@@ -207,16 +207,25 @@ def set_commands(state):
     """Меню команд в Telegram (кнопка «/» у поля ввода)."""
     if state.get("cmds") == CMDS_VERSION:
         return
+    ok = False
     try:
         r = TG.post(
             f"{API}/setMyCommands",
             json={"commands": [{"command": c, "description": d} for c, d in COMMANDS]},
             timeout=30,
         )
-        if r.status_code == 200:
-            state["cmds"] = CMDS_VERSION
+        print(f"setMyCommands: {r.status_code} {r.text[:200]}")
+        ok = r.status_code == 200
+        r2 = TG.post(
+            f"{API}/setChatMenuButton",
+            json={"chat_id": TG_CHAT, "menu_button": {"type": "commands"}},
+            timeout=30,
+        )
+        print(f"setChatMenuButton: {r2.status_code} {r2.text[:200]}")
     except requests.RequestException as e:
-        print(f"setMyCommands: {e}")
+        print(f"Меню команд: {e}")
+    if ok:
+        state["cmds"] = CMDS_VERSION
 
 
 def get_updates(offset):
