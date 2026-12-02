@@ -9,10 +9,13 @@ from collections import Counter
 import requests
 from bs4 import BeautifulSoup
 
+LEGENDS_ERROR = ""
 try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import legends
-except ImportError:
+except Exception as e:  # файл отсутствует, повреждён или с ошибкой
     legends = None
+    LEGENDS_ERROR = f"{type(e).__name__}: {e}"
 
 URL = os.environ["FUNPAY_URL"]
 MIN_P = float(os.environ.get("MIN_PRICE") or 0)
@@ -299,6 +302,11 @@ def parse_best_args(args):
             else:
                 flt["ar"] = (lo, hi)  # «ранг 50» = ровно 50
             continue
+        if re.fullmatch(r"\d+(?:\s*[-–—]\s*\d+|\+)?", t):
+            # число без слова: считается рангом, например «40+», «50», «40-55»
+            lo, hi, _, i, _ = parse_range(toks, i)
+            flt["ar"] = (lo, hi)
+            continue
         if t in REGIONS:
             flt["region"] = REGIONS[t]
         else:
@@ -389,13 +397,18 @@ def describe_filters(flt):
 
 def handle_best(args, items):
     if legends is None:
-        send("Для /best нужен файл legends.py в репозитории (рядом с monitor.py).")
+        folder = os.path.dirname(os.path.abspath(__file__))
+        send(
+            "Не удалось загрузить legends.py.\n"
+            f"Ошибка: {html.escape(LEGENDS_ERROR)}\n"
+            f"Файлы рядом с monitor.py: {html.escape(', '.join(sorted(os.listdir(folder))))}"
+        )
         return
     flt, unknown = parse_best_args(args)
     if unknown:
         send(
             "Не понял: " + html.escape(", ".join(unknown))
-            + "\nФормат: /best европа ранг 40-55 цена до 3000"
+            + "\nФормат: /best европа 40+ цена 100-800"
         )
         return
     k, hits, n_cands = find_best(items, flt)
@@ -447,8 +460,8 @@ HELP = (
     "/find слово ранг — поиск, например: /find Арлекино 50\n"
     "Слов может быть несколько, ранг можно не указывать.\n"
     "/best — самые выгодные лоты по цене за легендарку, например:\n"
-    "/best европа ранг 40-55 цена до 3000\n"
-    "(регион, ранг и цена — по желанию, в любом порядке)"
+    "/best европа 40+ цена 100-800\n"
+    "(регион, ранг и цена — по желанию, в любом порядке; число без слов — это ранг)"
 )
 
 
