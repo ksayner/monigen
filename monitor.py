@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import os
 import re
 import sys
@@ -54,13 +55,14 @@ MIN_REVIEWS, MIN_STARS, MIN_AGE_M = 10, 4, 3  # отзывов, звёзд, ме
 # учёт прибыли
 FEE_PERCENT = 10  # комиссия FunPay, % (проверь актуальную и поправь)
 
-CMDS_VERSION = "v4"
+CMDS_VERSION = "v5"
 COMMANDS = [
     ("list", "Список лотов в диапазоне цен"),
     ("find", "Поиск: /find слово ранг"),
     ("best", "Лоты по цене за легендарку"),
     ("deals", "Оценка выгоды относительно рынка"),
     ("stats", "Статистика спроса"),
+    ("top", "Топ игр и сервисов для заработка"),
     ("profit", "Учёт прибыли"),
     ("buy", "Записать покупку: /buy 450 заметка"),
     ("sell", "Записать продажу: /sell 3 1900"),
@@ -100,7 +102,10 @@ def parse_age_months(text):
 
 
 def parse(page):
-    soup = BeautifulSoup(page, "html.parser")
+    return parse_soup(BeautifulSoup(page, "html.parser"))
+
+
+def parse_soup(soup):
     items = []
     for a in soup.select("a.tc-item"):
         m = re.search(r"id=(\d+)", a.get("href", ""))
@@ -966,6 +971,249 @@ def cmd_profit(state, now):
     send("\n".join(lines))
 
 
+# ======================= РЫНОК FUNPAY: /top =======================
+HOME_URL = "https://funpay.com/"
+CAT_REFRESH = 7 * 86400  # как часто обновлять список категорий
+CRAWL_NEW = 8  # сколько новых категорий открывать за запуск
+CRAWL_PAGES = 12  # всего страниц за запуск
+CRAWL_TIME = 100  # максимум секунд на обход за запуск
+CRAWL_PAUSE = 1.5  # пауза между страницами, сек
+BIG_LOTS = 30  # категории от этого размера обновляются чаще
+TRACK_EVERY = 3 * 3600  # частота обновления крупных категорий
+SMALL_EVERY = 24 * 3600  # частота обновления мелких категорий
+MIN_DT = 1800  # минимальный интервал между снимками категории
+MIN_SPAN = 6 * 3600  # сколько часов наблюдений нужно для оценки оборота
+RANK_MIN_LOTS = 20  # минимум лотов в категории для рейтинга
+RANK_MIN_SELLERS = 5  # минимум продавцов для рейтинга
+MIN_TURN = 500  # минимум оборота (₽ в сутки), чтобы попасть в рейтинг
+TOP_N = 10
+
+
+def fetch_categories():
+    """Список категорий лотов с главной страницы FunPay: {id: {'gm': игра, 'nm': категория}}."""
+    r = requests.get(HOME_URL, headers=HEADERS, cookies={"cy": "rub"}, timeout=30)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    cats, title_links = {}, {}
+    for a in soup.select('a[href*="/lots/"]'):
+        m = re.search(r"/lots/(\d+)(?:/|$|\?|#)", a.get("href", ""))
+        if not m:
+            continue
+        cid = m.group(1)
+        text = a.get_text(" ", strip=True)
+        if a.find_parent(class_="game-title"):
+            title_links.setdefault(cid, text)
+            continue
+        item = a.find_parent(class_="promo-game-item")
+        game_el = item.select_one(".game-title") if item else None
+        game = game_el.get_text(" ", strip=True) if game_el else ""
+        cats.setdefault(cid, {"gm": game, "nm": text})
+    for cid, text in title_links.items():
+        cats.setdefault(cid, {"gm": "", "nm": text})
+    return cats
+
+
+def fetch_category(cid):
+    """Загружает страницу категории. Возвращает (лоты в рублях или None, заголовок страницы)."""
+    r = requests.get(f"https://funpay.com/lots/{cid}/", headers=HEADERS, cookies={"cy": "rub"}, timeout=25)
+    if r.status_code == 404:
+        return [], ""
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    h1 = soup.find("h1")
+    title = h1.get_text(" ", strip=True) if h1 else ""
+    items = parse_soup(soup)
+    if not items:
+        return [], title
+    units = Counter(i["unit"] for i in items)
+    if units.most_common(1)[0][0] != "₽":
+        return None, title
+    return [i for i in items if i["unit"] == "₽"], title
+
+
+def update_category(rec, lots, title, now):
+    """Обновляет снимок категории и считает, сколько лотов ушло с прошлой проверки."""
+    ids = [int(i["id"]) for i in lots]
+    n = len(lots)
+    prices = sorted(i["price"] for i in lots)
+    if title and not rec.get("gm"):
+        rec["tt"] = title[:40]
+    if rec.get("t"):
+        dt = now - rec["t"]
+        if dt < MIN_DT:
+            return False
+        if rec.get("n", 0) >= 20 and n < 0.5 * rec["n"]:
+            print(f"Категория {title}: страница пришла неполной, пропускаю")
+            return False
+        if rec.get("mx"):
+            new = sum(1 for x in ids if x > rec["mx"])  # новые лоты имеют бо́льшие номера
+            gone = max(0, rec["n"] + new - n)  # было + пришло - осталось = ушло
+            decay = 0.5 ** (dt / (3 * 86400))  # старые данные постепенно «забываются»
+            rec["g"] = rec.get("g", 0) * decay + gone
+            rec["s"] = rec.get("s", 0) * decay + dt
+    rec["n"] = n
+    rec["mx"] = max([rec.get("mx", 0)] + ids)
+    rec["t"] = int(now)
+    rec["p"] = round(median(prices), 1) if prices else 0
+    rec["sl"] = len({i["seller"] for i in lots if i["seller"]})
+    return True
+
+
+def pick_categories(cats, now):
+    """Сначала новые категории, затем те, что давно не обновлялись."""
+    fresh = [c for c, r in cats.items() if not r.get("t") and now - r.get("bad", 0) > 7 * 86400]
+    due = []
+    for c, r in cats.items():
+        if not r.get("t"):
+            continue
+        every = TRACK_EVERY if r.get("n", 0) >= BIG_LOTS else SMALL_EVERY
+        if now - r["t"] >= every:
+            due.append((r["t"], c))
+    due.sort()
+    picked = fresh[:CRAWL_NEW]
+    picked += [c for _, c in due][: CRAWL_PAGES - len(picked)]
+    if len(picked) < CRAWL_PAGES:
+        picked += [c for c in fresh[CRAWL_NEW:]][: CRAWL_PAGES - len(picked)]
+    return picked
+
+
+def crawl_market(state, now):
+    """Обходит часть категорий FunPay за запуск. Ничего не ломает в основной работе при ошибках."""
+    mk = state["mkt"]
+    if now < mk.get("pause", 0):
+        return
+    t0 = time.monotonic()
+    if now - mk["ts"] > (CAT_REFRESH if mk["cats"] else 3600):
+        try:
+            found = fetch_categories()
+            mk["ts"] = int(now)
+            if found:
+                mk.pop("fail", None)
+                for cid, v in found.items():
+                    rec = mk["cats"].setdefault(cid, {})
+                    rec["gm"], rec["nm"] = v["gm"][:40], v["nm"][:40]
+            else:
+                mk["fail"] = int(now)
+                print("На главной странице не найдено категорий (возможно, изменилась вёрстка)")
+        except (requests.RequestException, ValueError) as e:
+            print(f"Список категорий не загрузился: {e}")
+    if not mk["cats"]:
+        return
+    fails = done = 0
+    for cid in pick_categories(mk["cats"], now):
+        if time.monotonic() - t0 > CRAWL_TIME:
+            break
+        rec = mk["cats"][cid]
+        try:
+            lots, title = fetch_category(cid)
+        except requests.RequestException as e:
+            fails += 1
+            print(f"Категория {cid}: {e}")
+            if fails >= 3:
+                mk["pause"] = int(now + 1800)  # похоже на блокировку: пауза на полчаса
+                print("Несколько ошибок подряд, обход рынка приостановлен на 30 минут")
+                break
+            continue
+        if lots is None:
+            rec["bad"] = int(now)  # цены не в рублях
+        else:
+            update_category(rec, lots, title, now)
+            done += 1
+        time.sleep(CRAWL_PAUSE)
+    print(f"Обход рынка: страниц {done}, всего категорий {len(mk['cats'])}")
+
+
+def cat_label(rec, cid):
+    gm, nm = rec.get("gm", ""), rec.get("nm", "")
+    if gm and nm:
+        return f"{gm} — {nm}"
+    return gm or rec.get("tt") or nm or f"категория {cid}"
+
+
+def eligible(rec):
+    return (
+        rec.get("s", 0) >= MIN_SPAN
+        and rec.get("n", 0) >= RANK_MIN_LOTS
+        and rec.get("sl", 0) >= RANK_MIN_SELLERS
+        and rec.get("p", 0) > 0
+    )
+
+
+def handle_top(args, state):
+    cats = state["mkt"]["cats"]
+    n_top, by_cat, words = TOP_N, False, []
+    for a in args:
+        if a.isdigit():
+            n_top = max(1, min(30, int(a)))
+        elif norm(a) in ("категории", "категория", "cat"):
+            by_cat = True
+        else:
+            words.append(norm(a))
+    visited = sum(1 for r in cats.values() if r.get("t"))
+    ready = sum(1 for r in cats.values() if eligible(r))
+    progress = f"Охвачено категорий: {visited} из {len(cats)} · с данными для оценки: {ready}"
+    if not cats:
+        if state["mkt"].get("fail"):
+            send(
+                "<b>Топ игр и сервисов</b>\nНа главной странице FunPay бот не нашёл список категорий, "
+                "возможно, изменилась вёрстка. Напиши мне, и я поправлю разбор."
+            )
+        else:
+            send("<b>Топ игр и сервисов</b>\nБот ещё не собрал список категорий FunPay. Он начнёт при ближайших проверках.")
+        return
+
+    rows = {}
+    for cid, rec in cats.items():
+        label = cat_label(rec, cid)
+        if words and not all(w in norm(label) for w in words):
+            continue
+        if not eligible(rec):
+            continue
+        per_day = rec["g"] / (rec["s"] / 86400)
+        turn = per_day * rec["p"]
+        key = cid if by_cat else (rec.get("gm") or label)
+        d = rows.setdefault(
+            key, {"name": label if by_cat else (rec.get("gm") or label),
+                  "turn": 0.0, "sales": 0.0, "sellers": 0, "best": (0.0, "")}
+        )
+        d["turn"] += turn
+        d["sales"] += per_day
+        d["sellers"] += rec["sl"]
+        if turn > d["best"][0]:
+            d["best"] = (turn, rec.get("nm") or label)
+    ranked = [d for d in rows.values() if d["turn"] >= MIN_TURN and d["sellers"] >= RANK_MIN_SELLERS and d["sales"] > 0]
+    for d in ranked:
+        d["score"] = d["turn"] / math.sqrt(d["sellers"])
+    ranked.sort(key=lambda d: d["score"], reverse=True)
+
+    what = "категорий" if by_cat else "игр и сервисов"
+    flt = f" · «{html.escape(' '.join(words))}»" if words else ""
+    if not ranked:
+        send(
+            f"<b>Топ {what}</b>{flt}\n{progress}\n"
+            f"Для оценки нужно минимум {MIN_SPAN // 3600} часов наблюдений по категории, "
+            "данные копятся. Загляни позже."
+        )
+        return
+    blocks = []
+    for i, d in enumerate(ranked[:n_top], 1):
+        sales = f"{d['sales']:.0f}" if d["sales"] >= 10 else f"{d['sales']:.1f}"
+        lines = [
+            f"<b>{i}. {html.escape(d['name'])}</b>",
+            f"≈ {fmt_price(d['turn'])} ₽/сутки · продаж {sales} · ср. чек {fmt_price(d['turn'] / d['sales'])} ₽",
+            f"Продавцов: {d['sellers']} · на продавца ≈ {fmt_price(d['turn'] / d['sellers'])} ₽/сутки",
+        ]
+        if not by_cat and d["best"][1]:
+            lines.append(f"Лучше всего: {html.escape(d['best'][1])} ({d['best'][0] / d['turn'] * 100:.0f}%)")
+        blocks.append("\n".join(lines))
+    header = f"<b>Топ-{min(n_top, len(ranked))} {what}</b>{flt}\nпо обороту с учётом конкуренции\n{progress}"
+    blocks.append(
+        "<i>Продажа = лот пропал со страницы (продан или снят). Рейтинг = оборот ÷ √продавцов: "
+        "учитывает и размер рынка, и конкуренцию. Закупочную цену бот не знает.</i>"
+    )
+    send_blocks(header, blocks)
+
+
 # ======================= КОМАНДЫ =======================
 HELP = (
     "<b>Команды</b>\n"
@@ -974,6 +1222,7 @@ HELP = (
     "/best — лоты по цене за легендарку\n"
     "/deals — оценка выгоды относительно рынка\n"
     "/stats — статистика спроса\n"
+    "/top — топ игр и сервисов для заработка (/top 20, /top слово, /top категории)\n"
     "/profit — учёт прибыли\n"
     "/buy 450 заметка — записать покупку\n"
     "/sell 3 1900 — записать продажу записи №3\n"
@@ -1003,6 +1252,8 @@ def handle_local(text, state, now, model_cache):
         cmd_profit(state, now)
     elif cmd == "/stats":
         handle_stats(state, now)
+    elif cmd == "/top":
+        handle_top(args, state)
     else:
         send(HELP)
 
@@ -1051,6 +1302,7 @@ def default_state():
     return {
         "seen": [], "offset": 0, "last_check": 0, "err_sent": 0,
         "lots": {}, "ledger": [], "mk": {}, "since": 0, "cmds": "",
+        "mkt": {"ts": 0, "cats": {}, "pause": 0},
     }
 
 
@@ -1062,6 +1314,8 @@ def load_state():
         data = {"seen": data}
     for key, default in default_state().items():
         data.setdefault(key, default)
+    for key, default in default_state()["mkt"].items():
+        data["mkt"].setdefault(key, default)
     return data
 
 
@@ -1160,6 +1414,10 @@ def main():
             state["seen"] = (state["seen"] + [i["id"] for i in new])[-5000:]
             state["last_check"] = now
             print(f"Всего на странице: {len(items)}, подходит: {len(matching)}, новых: {len(new)}")
+            try:
+                crawl_market(state, now)
+            except Exception as e:  # обход рынка не должен ломать основную работу
+                print(f"Обход рынка: {type(e).__name__}: {e}")
     finally:
         if not first_run or state["last_check"]:
             save_state(state)
