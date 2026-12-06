@@ -43,11 +43,23 @@ STEP, MAX_STEPS = 5, 30  # шаг расширения диапазона и м�
 MID_E, MID_S = (EV_LO + EV_HI) / 2, (ST_LO + ST_HI) / 2
 
 # оценка выгоды и история
-DEAL_DROP = 0.20  # лот «выгодный», если дешевле рынка минимум на 20%
-MIN_SAMPLE = 8  # минимум лотов в группе по рангу для своей рыночной цены
-MARKET_DAYS = 14  # сколько дней проданных/снятых лотов учитывать в рынке
-HISTORY_DAYS = 30  # сколько дней хранить исчезнувшие лоты
+DEAL_DROP = 0.20  # для /stats: «дешевле рынка» при скидке от 20%
+MARKET_DAYS = 14  # сколько дней проданных/снятых лотов учитывать в аналогах
+HISTORY_DAYS = 14  # сколько дней хранить исчезнувшие лоты
 STATS_DAYS = 7  # период для /stats
+
+# оценка по аналогам и прибыль
+K_ANALOGS = 12  # сколько ближайших аналогов брать
+MIN_ANALOGS = 5  # минимум аналогов для оценки
+MAX_D2, MAX_D2_LOW = 9.0, 20.0  # «близость» аналога (квадрат расстояния), обычная и ослабленная
+SELL_DISCOUNT = 0.95  # перепродаю на 5% ниже цены аналогов, чтобы продать быстрее
+MIN_PROFIT = 150  # «выгодный» лот: прибыль от стольких ₽ ...
+MIN_MARGIN = 0.20  # ... и маржа от 20% к цене покупки
+DROP_MIN = 0.05  # падение цены от 5% считается заметным
+STALE_DAYS = 14  # напоминать о непроданных аккаунтах из учёта через столько дней
+STALE_EVERY = 3 * 86400  # и повторять не чаще раза в 3 дня
+MAX_WATCHES = 20  # максимум наблюдений /watch
+WATCH_SHOW = 10  # сколько лотов показывать при создании наблюдения
 
 # надёжность продавца
 MIN_REVIEWS, MIN_STARS, MIN_AGE_M = 10, 4, 3  # отзывов, звёзд, месяцев на сайте
@@ -55,12 +67,15 @@ MIN_REVIEWS, MIN_STARS, MIN_AGE_M = 10, 4, 3  # отзывов, звёзд, ме
 # учёт прибыли
 FEE_PERCENT = 10  # комиссия FunPay, % (проверь актуальную и поправь)
 
-CMDS_VERSION = "v5"
+CMDS_VERSION = "v6"
 COMMANDS = [
     ("list", "Список лотов в диапазоне цен"),
     ("find", "Поиск: /find слово ранг"),
     ("best", "Лоты по цене за легендарку"),
-    ("deals", "Оценка выгоды относительно рынка"),
+    ("deals", "Выгодные лоты с прогнозом прибыли"),
+    ("watch", "Наблюдение: /watch слова ранг цена"),
+    ("unwatch", "Удалить наблюдение: /unwatch 1"),
+    ("price", "Оценка и цена продажи аккаунта"),
     ("stats", "Статистика спроса"),
     ("top", "Топ игр и сервисов для заработка"),
     ("profit", "Учёт прибыли"),
@@ -344,30 +359,43 @@ def seller_flags(lot):
     return flags
 
 
-def lot_block(lot, e=0, s=0, score=None, fair=None, head_extra=""):
-    """Карточка лота: цена и оценка, строка характеристик, название-ссылка."""
+def lot_block(lot, ev=None, head_extra="", counts=None):
+    """Карточка лота: цена и оценка, характеристики, прогноз перепродажи, название-ссылка."""
+    f = ev["f"] if ev else lot_features(lot)
+    e, s = counts if counts else (f["e"], f["s"])
     head = f"<code>{fmt_price(lot['price'])} ₽</code>"
-    if score is not None:
-        txt = fmt_score(score)
-        if score <= -DEAL_DROP:
-            txt = f"<b>{txt}</b>"
-        head += f"  {txt} к рынку (≈{fmt_price(fair)} ₽)"
+    if ev and ev["ok"]:
+        txt = f"{fmt_score(ev['score'])} к рынку · прибыль ≈ {fmt_signed(ev['profit'])} ₽"
+        head += "  " + (f"<b>{txt}</b>" if is_deal(ev) else txt)
     if head_extra:
         head += f"  {head_extra}"
     meta = []
-    ar = extract_ar(lot["desc"])
-    if ar is not None:
-        meta.append(f"<b>AR {ar}</b>")
+    if f["a"] is not None:
+        meta.append(f"<b>AR {f['a']}</b>")
     if e:
         meta.append(f"ивент {e}")
     if s:
         meta.append(f"станд {s}")
+    if f["we"] or f["ws"]:
+        meta.append(f"молитв {f['we']}+{f['ws']}")
+    if f["pg"]:
+        meta.append(f"примо {fmt_price(f['pg'])}")
     flags = seller_flags(lot)
     if flags:
         meta.append("⚠ " + ", ".join(flags))
+    if f["h"]:
+        meta.append("⚠ возможны неназванные леги")
     lines = [head]
     if meta:
         lines.append(" · ".join(meta))
+    if ev and ev["ok"]:
+        extra = f"перепродажа ≈ {fmt_price(ev['resale'])} ₽"
+        if ev["life"]:
+            extra += f" за ≈{fmt_dur(ev['life'])}"
+        extra += f" · аналогов {ev['n']}" + (" (мало)" if ev["low"] else "")
+        lines.append(f"<i>{extra}</i>")
+    elif ev is not None:
+        lines.append("<i>мало аналогов для оценки</i>")
     title = html.escape(clean_title(lot["desc"]), quote=False)
     if lot.get("url"):
         title = f'<a href="{html.escape(lot["url"], quote=True)}">{title}</a>'
@@ -462,25 +490,27 @@ def legend_counts(desc):
 
 # ======================= ФИЛЬТРЫ КОМАНД =======================
 def parse_range(toks, i):
-    """Разбирает число, диапазон (40-55), '40+', 'до N', 'от N'.
+    """Разбирает число, диапазон (40-55), '40+', 'до N', 'от N', 'от N до M'.
     Возвращает (lo, hi, одиночное_число, новый_индекс, что-то_разобрано)."""
     lo = hi = None
     bare = False
+    last = None
     start = i
     while i < len(toks):
         t = toks[i]
+        nothing = lo is None and hi is None
         m = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", t)
-        if m:
+        if m and nothing:
             lo, hi = int(m.group(1)), int(m.group(2))
-        elif re.fullmatch(r"\d+\+", t):
+        elif re.fullmatch(r"\d+\+", t) and nothing:
             lo = int(t[:-1])
-        elif t in ("до", "от") and i + 1 < len(toks) and toks[i + 1].isdigit():
-            if t == "до":
-                hi = int(toks[i + 1])
-            else:
-                lo = int(toks[i + 1])
+        elif t == "от" and nothing and i + 1 < len(toks) and toks[i + 1].isdigit():
+            lo, last = int(toks[i + 1]), "от"
             i += 1
-        elif t.isdigit() and lo is None and hi is None:
+        elif t == "до" and hi is None and (nothing or last == "от") and i + 1 < len(toks) and toks[i + 1].isdigit():
+            hi = int(toks[i + 1])
+            i += 1
+        elif t.isdigit() and nothing:
             lo = hi = int(t)
             bare = True
         else:
@@ -490,12 +520,21 @@ def parse_range(toks, i):
 
 
 def parse_best_args(args):
-    flt = {"region": None, "ar": (None, None), "price": (None, None), "trusted": False}
+    flt = {"region": None, "ar": (None, None), "price": (None, None), "trusted": False, "min_profit": None}
     unknown = []
     toks = [a.lower().replace("₽", "").replace("ё", "е") for a in args]
     i = 0
     while i < len(toks):
         t = toks[i]
+        if t in ("прибыль", "profit") and i + 1 < len(toks) and re.fullmatch(r"\d+\+?", toks[i + 1]):
+            flt["min_profit"] = int(toks[i + 1].rstrip("+"))
+            i += 2
+            continue
+        if t in ("до", "от") and i + 1 < len(toks) and toks[i + 1].isdigit():
+            plo, phi = flt["price"]  # «до 800» без слова = цена
+            flt["price"] = (plo, int(toks[i + 1])) if t == "до" else (int(toks[i + 1]), phi)
+            i += 2
+            continue
         if t in ("ранг", "ar", "ар", "цена", "price"):
             lo, hi, bare, i, ok = parse_range(toks, i + 1)
             if not ok:
@@ -507,8 +546,14 @@ def parse_best_args(args):
             continue
         if re.fullmatch(r"\d+(?:\s*[-–—]\s*\d+|\+)?", t):
             # число без слова: считается рангом, например «40+», «50», «40-55»
-            lo, hi, _, i, _ = parse_range(toks, i)
-            flt["ar"] = (lo, hi)
+            mm = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", t)
+            if mm:
+                flt["ar"] = (int(mm.group(1)), int(mm.group(2)))
+            elif t.endswith("+"):
+                flt["ar"] = (int(t[:-1]), None)
+            else:
+                flt["ar"] = (int(t), int(t))
+            i += 1
             continue
         if t in ("надежные", "надежный", "надежных", "trust", "trusted"):
             flt["trusted"] = True
@@ -562,10 +607,12 @@ def describe_filters(flt):
             parts.append(f"до {hi} ₽")
     if flt.get("trusted"):
         parts.append("надёжные продавцы")
+    if flt.get("min_profit"):
+        parts.append(f"прибыль от {flt['min_profit']} ₽")
     return " · ".join(parts) if parts else "без фильтров"
 
 
-# ======================= ИСТОРИЯ ЛОТОВ И РЫНОК =======================
+# ======================= ПРИЗНАКИ ЛОТА, ИСТОРИЯ, ОЦЕНКА ПО АНАЛОГАМ =======================
 AR_BUCKETS = [(20, "1–20"), (35, "21–35"), (45, "36–45"), (55, "46–55"), (999, "56+")]
 BUCKET_ORDER = [b for _, b in AR_BUCKETS] + ["?"]
 
@@ -579,12 +626,83 @@ def ar_bucket(ar):
     return "?"
 
 
-def weight(e, s):
-    return e * MID_E + s * MID_S
+SIG_RE = re.compile(r"(?<![a-zа-я0-9])сигна(?!л)[а-я]*")  # «сигна» = сигнатурное оружие
+EXTRA_RE = re.compile(r"(?<![a-zа-я0-9])(\d{1,3})\s*(станд[а-я]*|ивент[а-я]*)\s+лег[а-я]*")  # «3 стандарт леги»
+ALL_STD_RE = re.compile(r"(?<![a-zа-я0-9])все\s+станд")
+HIDDEN_RE = re.compile(
+    r"(?<![a-zа-я0-9])(?:и\s+друг[а-я]*|на\s+выбор|\d{1,3}\s*(?:лег[а-я]*|пятизвезд[а-я]*|5\s*звезд[а-я]*))"
+)
+
+
+def region_code(lot):
+    for place in (lot.get("server") or "", lot["desc"]):
+        t = norm_text(place)
+        if "европа" in t:
+            return "e"
+        if "азия" in t:
+            return "a"
+        if "америка" in t:
+            return "m"
+        if re.search(r"(?<![a-z])(?:tw|hk|mo)(?![a-z])", t):
+            return "t"
+    return "?"
+
+
+def attr_num(t, word):
+    found = re.findall(rf"(?<![a-zа-я0-9]){word}\s+(\d{{1,7}})(?!\d)", t)
+    return int(found[-1]) if found else 0
+
+
+def parse_attrs(desc):
+    """Молитвы (ивент, стандарт) и примогемы из характеристик лота: «Ивент 59, Стандарт 130, Примогемы 21000»."""
+    t = norm_text(desc)
+    return attr_num(t, "ивент"), attr_num(t, "стандарт"), attr_num(t, "примогемы")
+
+
+def lot_features(lot):
+    """Всё, по чему сравниваем лоты: регион, ранг, легендарки, молитвы, примогемы, подозрение на неназванное."""
+    desc = lot["desc"]
+    e, s = legend_counts(desc)
+    t = norm_text(desc)
+    e += min(len(SIG_RE.findall(t)), e)  # сигнатурка к каждому ивентовому персонажу максимум
+    for n, kind in EXTRA_RE.findall(t):
+        if kind.startswith("станд"):
+            s += int(n)
+        else:
+            e += int(n)
+    if ALL_STD_RE.search(t):
+        s = max(s, len(getattr(legends, "STANDARD_CHARS", None) or ()) or 7)
+    we, ws, pg = parse_attrs(desc)
+    return {
+        "r": region_code(lot), "a": extract_ar(desc), "e": e, "s": s,
+        "we": we, "ws": ws, "pg": pg, "h": 1 if HIDDEN_RE.search(t) else 0,
+    }
+
+
+def recognized(f):
+    return bool(f["e"] or f["s"] or f["we"] or f["ws"] or f["pg"] or f["a"] is not None)
+
+
+def pack_features(f):
+    d = {"a": f["a"], "r": f["r"], "e": f["e"], "s": f["s"]}
+    for k in ("we", "ws", "pg", "h"):
+        if f[k]:
+            d[k] = f[k]
+    return d
+
+
+def rec_features(rec):
+    return {
+        "r": rec.get("r", "?"), "a": rec.get("a"), "e": rec.get("e", 0), "s": rec.get("s", 0),
+        "we": rec.get("we", 0), "ws": rec.get("ws", 0), "pg": rec.get("pg", 0), "h": rec.get("h", 0),
+    }
+
+
+REC_V = 2  # версия записи о лоте (с молитвами, примогемами и регионом)
 
 
 def track(state, items, now):
-    """Ведёт историю: когда лот появился, какая цена, когда исчез (вероятно, продан)."""
+    """Ведёт историю: появление, цена, исчезновение (вероятно, продан). Возвращает {id: (было, стало)} для упавших цен."""
     lots = state["lots"]
     baseline = not lots
     if not state.get("since"):
@@ -592,20 +710,28 @@ def track(state, items, now):
     present = {i["id"]: i for i in items}
     active = [k for k, r in lots.items() if not r.get("g")]
     glitch = bool(active) and len(present) < 0.6 * len(active)  # страница пришла неполной
+    drops = {}
 
     for lid, lot in present.items():
+        price = round(lot["price"], 2)
         rec = lots.get(lid)
         if rec is None:
-            e, s = legend_counts(lot["desc"])
-            lots[lid] = {
-                "p": round(lot["price"], 2), "e": e, "s": s, "a": extract_ar(lot["desc"]),
-                "f": int(now), "g": 0, "b": 1 if baseline else 0,
-            }
-        else:
-            rec["p"] = round(lot["price"], 2)
-            if rec.get("g") or rec.get("m"):
-                rec["g"] = 0
-                rec.pop("m", None)
+            rec = {"p": price, "f": int(now), "g": 0, "b": 1 if baseline else 0, "v": REC_V}
+            rec.update(pack_features(lot_features(lot)))
+            lots[lid] = rec
+            continue
+        old = rec.get("p", 0)
+        if not rec.get("g") and old and price < old * (1 - DROP_MIN):
+            drops[lid] = (old, price)
+        rec["p"] = price
+        if rec.get("g") or rec.get("m"):
+            rec["g"] = 0
+            rec.pop("m", None)
+        if rec.get("v") != REC_V:  # запись старого формата: дополняем признаками
+            for k in ("we", "ws", "pg", "h"):
+                rec.pop(k, None)
+            rec.update(pack_features(lot_features(lot)))
+            rec["v"] = REC_V
 
     if glitch:
         print(f"Страница неполная ({len(present)} из ~{len(active)}), исчезновения не учитываю")
@@ -620,52 +746,94 @@ def track(state, items, now):
     old = [k for k, r in lots.items() if r.get("g") and now - r["g"] > HISTORY_DAYS * 86400]
     for k in old:
         del lots[k]
+    return drops
 
 
-def market_model(lots, now):
-    """Рыночная цена «за единицу легендарок» по группам ранга (медиана текущих и недавно исчезнувших лотов)."""
-    per, allr = defaultdict(list), []
-    for rec in lots.values():
-        g = rec.get("g", 0)
-        if g and now - g > MARKET_DAYS * 86400:
-            continue
-        w = weight(rec["e"], rec["s"])
-        if w <= 0:
-            continue
-        r = rec["p"] / w
-        per[ar_bucket(rec.get("a"))].append(r)
-        allr.append(r)
-    if not allr:
-        return None
-    base = (median(allr), len(allr), True)
-    model = {"all": (base[0], base[1], False)}
-    for b in BUCKET_ORDER:
-        lst = per.get(b, [])
-        model[b] = (median(lst), len(lst), False) if len(lst) >= MIN_SAMPLE else base
-    return model
+def wquant(pairs, q):
+    """Взвешенный квантиль: pairs = [(значение, вес)]."""
+    pairs = sorted(pairs)
+    total = sum(w for _, w in pairs)
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= q * total - 1e-9:
+            return v
+    return pairs[-1][0]
 
 
-def snapshot_market(state, model, now):
-    """Раз в сутки сохраняет рыночные цены, чтобы видеть тренд."""
-    if not model:
-        return
-    day = time.strftime("%Y-%m-%d", time.gmtime(now))
-    mk = state.setdefault("mk", {})
-    if day not in mk:
-        mk[day] = {b: [round(v[0], 3), v[1]] for b, v in model.items() if not v[2]}
-        for d in sorted(mk)[:-60]:
-            del mk[d]
+class Valuer:
+    """Оценка лота по ближайшим аналогам: тот же регион, похожие ранг, легендарки, молитвы, примогемы."""
+
+    def __init__(self, lots, now):
+        self.by_e = defaultdict(list)
+        self.size = 0
+        for lid, rec in lots.items():
+            if rec.get("v") != REC_V or rec.get("h") or rec.get("p", 0) <= 0:
+                continue
+            g = rec.get("g", 0)
+            if g and now - g > MARKET_DAYS * 86400:
+                continue
+            life = rec["g"] - rec["f"] if g and not rec.get("b") and rec["g"] >= rec["f"] else None
+            eq = rec.get("we", 0) + rec.get("pg", 0) / 160  # 160 примогемов = 1 молитва
+            self.by_e[rec.get("e", 0)].append(
+                (rec.get("r", "?"), rec.get("a"), rec.get("s", 0), eq, rec.get("ws", 0), rec["p"], bool(g), life, lid)
+            )
+            self.size += 1
+
+    def value(self, f, exclude=None):
+        fe, fs, fa, fr = f["e"], f["s"], f["a"], f["r"]
+        feq, fws = f["we"] + f["pg"] / 160, f["ws"]
+        cand = []
+        for e in range(max(0, fe - 2), fe + 3):
+            for r, a, s, eq, ws, price, gone, life, lid in self.by_e.get(e, ()):
+                if lid == exclude:
+                    continue
+                d2 = (e - fe) ** 2 + ((s - fs) / 2) ** 2 + ((eq - feq) / 30) ** 2 + ((ws - fws) / 80) ** 2
+                if fa is None and a is None:
+                    pass
+                elif fa is None or a is None:
+                    d2 += 6.25
+                else:
+                    d2 += ((fa - a) / 8) ** 2
+                if fr != "?" and r != "?" and r != fr:
+                    d2 += 6.25
+                cand.append((d2, price, gone, life, lid, a, e, s, r))
+        if not cand:
+            return None
+        cand.sort(key=lambda x: x[0])
+        top = cand[:K_ANALOGS]
+        close, low = [c for c in top if c[0] <= MAX_D2], False
+        if len(close) < MIN_ANALOGS:
+            close, low = [c for c in top if c[0] <= MAX_D2_LOW], True
+            if len(close) < MIN_ANALOGS:
+                return None
+        pairs = [(c[1], 1 / (1 + c[0]) * (1.5 if c[2] else 1.0)) for c in close]  # проданные весят больше
+        lives = [c[3] for c in close if c[3] is not None]
+        return {
+            "fair": wquant(pairs, 0.5), "q25": wquant(pairs, 0.25), "q75": wquant(pairs, 0.75),
+            "n": len(close), "low": low, "life": median(lives) if len(lives) >= 3 else None,
+            "analogs": close,
+        }
 
 
-def lot_eval(lot, model):
-    if not model:
-        return None
-    e, s = legend_counts(lot["desc"])
-    if not e + s:
-        return None
-    ratio = model[ar_bucket(extract_ar(lot["desc"]))][0]
-    fair = ratio * weight(e, s)
-    return {"e": e, "s": s, "fair": fair, "score": lot["price"] / fair - 1}
+def evaluate(lot, val, f=None):
+    """Оценка лота: рыночная цена по аналогам, прогноз прибыли после комиссии, время продажи."""
+    f = f or lot_features(lot)
+    ev = {"f": f, "ok": False, "hidden": bool(f["h"])}
+    res = val.value(f, exclude=lot["id"])
+    if not res or res["fair"] <= 0 or lot["price"] <= 0:
+        return ev
+    resale = res["fair"] * SELL_DISCOUNT
+    profit = resale * (1 - FEE_PERCENT / 100) - lot["price"]
+    ev.update(
+        ok=True, fair=res["fair"], resale=resale, profit=profit, margin=profit / lot["price"],
+        score=lot["price"] / res["fair"] - 1, n=res["n"], low=res["low"], life=res["life"],
+    )
+    return ev
+
+
+def is_deal(ev, min_profit=MIN_PROFIT):
+    return bool(ev) and ev["ok"] and not ev["hidden"] and not ev["low"] and ev["profit"] >= min_profit and ev["margin"] >= MIN_MARGIN
 
 
 # ======================= /best =======================
@@ -736,74 +904,281 @@ def handle_best(args, items):
         )
     header += f"Найдено: {len(hits)}" + (f", показаны {BEST_SHOW} лучших" if len(hits) > BEST_SHOW else "")
     blocks = [
-        lot_block(lot, e, s, head_extra=f"≈{fmt_price(lot['price'] / (e + s))} ₽/лега")
+        lot_block(lot, counts=(e, s), head_extra=f"≈{fmt_price(lot['price'] / (e + s))} ₽/лега")
         for lot, e, s in hits[:BEST_SHOW]
     ]
     send_blocks(header, blocks)
 
 
 # ======================= /deals =======================
-def market_table(model):
-    rows = []
-    for b in BUCKET_ORDER:
-        r, n, fallback = model[b]
-        if fallback or n < MIN_SAMPLE:
-            continue
-        rows.append(f"AR {b:<6} {r * MID_E:>4.0f} / {r * MID_S:<4.0f} n={n}")
-    r, n, _ = model["all"]
-    rows.append(f"Все ранги {r * MID_E:>4.0f} / {r * MID_S:<4.0f} n={n}")
-    return "<pre>" + "\n".join(rows) + "</pre>"
-
-
-def handle_deals(args, items, state, now, model):
+def handle_deals(args, items, state, now, val):
     if need_legends():
         return
     flt, unknown = parse_best_args(args)
     if unknown:
-        return bad_args(unknown, "/deals европа 40+ цена до 3000 надёжные")
-    desc_f = html.escape(describe_filters(flt))
-    title = f"<b>Оценка выгоды</b> · {desc_f}"
-    if not model:
-        send(f"{title}\nПока мало данных о рынке: бот копит историю цен. Загляни через несколько проверок.")
+        return bad_args(unknown, "/deals европа 40+ до 3000 надёжные прибыль 300")
+    thr = flt["min_profit"] or MIN_PROFIT
+    title = f"<b>Выгодные лоты</b> · {html.escape(describe_filters(flt))}"
+    if val.size < 30:
+        send(f"{title}\nПока мало данных: в базе {val.size} лотов для сравнения. Бот копит историю, загляни позже.")
         return
-    cands = []
+    rows, unrated = [], 0
     for lot in items:
         if lot_passes(lot, flt):
-            ev = lot_eval(lot, model)
-            if ev:
-                cands.append((lot, ev))
-    if not cands:
-        send(f"{title}\nНет лотов с названными легендарками под эти фильтры.")
+            ev = evaluate(lot, val)
+            if ev["ok"]:
+                rows.append((lot, ev))
+            else:
+                unrated += 1
+    if not rows:
+        send(f"{title}\nНет лотов с оценкой под эти фильтры (без оценки: {unrated}).")
         return
-
-    trend = ""
-    week_ago = time.strftime("%Y-%m-%d", time.gmtime(now - 7 * 86400))
-    old = state.get("mk", {}).get(week_ago, {}).get("all")
-    if old and old[0]:
-        trend = f"\nРынок за неделю: {fmt_score(model['all'][0] / old[0] - 1)}"
+    rows.sort(key=lambda r: r[1]["profit"], reverse=True)
+    deals = [r for r in rows if is_deal(r[1], thr)]
     header = (
-        f"{title}\nРынок, ₽ за легу (ивент / станд):\n{market_table(model)}"
-        f"Оценено лотов: {len(cands)}{trend}"
+        f"{title}\nОценено по аналогам: {len(rows)} · без оценки: {unrated}\n"
+        f"Перепродажа по цене аналогов −{round((1 - SELL_DISCOUNT) * 100)}%, комиссия {FEE_PERCENT}%"
     )
-    cands.sort(key=lambda c: c[1]["score"])
-    deals = [c for c in cands if c[1]["score"] <= -DEAL_DROP]
     if deals:
         shown = deals[:DEALS_SHOW]
-        header += f"\n<b>Дешевле рынка на {round(DEAL_DROP * 100)}%+: {len(deals)}</b>"
+        header += f"\n<b>Выгодных: {len(deals)}</b>"
         if len(deals) > DEALS_SHOW:
-            header += f", показаны {DEALS_SHOW} лучших"
+            header += f", показаны {DEALS_SHOW} лучших по прибыли"
     else:
-        shown = cands[:5]
-        header += "\nЯвно выгодных нет, ближайшие к рынку:"
-    blocks = [lot_block(lot, ev["e"], ev["s"], ev["score"], ev["fair"]) for lot, ev in shown]
-    send_blocks(header, blocks)
+        shown = rows[:5]
+        header += "\nЯвно выгодных нет, лучшие по прибыли:"
+    send_blocks(header, [lot_block(lot, ev) for lot, ev in shown])
+
+
+# ======================= /watch =======================
+def watch_match(lot, w):
+    if not lot_passes(lot, w["flt"]):
+        return False
+    text = norm(lot["desc"])
+    return all(x in text for x in w["words"])
+
+
+def watch_title(w):
+    return f"<b>Наблюдение #{w['id']}</b> · {html.escape(w['label'])}"
+
+
+def handle_watch(args, items, state, now, val):
+    watches = state["watches"]
+    if not args:
+        if not watches:
+            send(
+                "Наблюдений нет.\nСоздать: /watch Арлекино 50 до 800\n"
+                "Бот пришлёт подходящие лоты, как только они появятся, и сообщит, если цена упадёт."
+            )
+            return
+        lines = ["<b>Наблюдения</b>"] + [f"#{w['id']} · {html.escape(w['label'])}" for w in watches]
+        send("\n".join(lines + ["", "Удалить: /unwatch номер"]))
+        return
+    if len(watches) >= MAX_WATCHES:
+        send(f"Максимум {MAX_WATCHES} наблюдений. Удали лишнее: /unwatch номер")
+        return
+    flt, unknown = parse_best_args(args)
+    words = [norm(w) for w in unknown]
+    base = describe_filters(flt)
+    if not words and base == "без фильтров":
+        send("Формат: /watch слова ранг цена\nНапример: /watch Арлекино 50 до 800")
+        return
+    label = " · ".join(x for x in (" ".join(unknown), "" if base == "без фильтров" else base) if x)
+    wid = max((w["id"] for w in watches), default=0) + 1
+    w = {"id": wid, "words": words, "flt": flt, "label": label, "seen": []}
+    hits = sorted((lot for lot in items if watch_match(lot, w)), key=lambda lot: lot["price"])
+    w["seen"] = [lot["id"] for lot in hits][:500]
+    watches.append(w)
+    header = f"{watch_title(w)}\nСоздано. Сейчас подходит лотов: {len(hits)}\nДальше пришлю только новые и подешевевшие."
+    if not hits:
+        send(header)
+        return
+    shown = hits[:WATCH_SHOW]
+    header += f"\nПоказаны {len(shown)} самых дешёвых:"
+    send_blocks(header, [lot_block(lot, evaluate(lot, val)) for lot in shown])
+
+
+def handle_unwatch(args, state):
+    wid = entry_id(args[0]) if args else None
+    w = next((x for x in state["watches"] if x["id"] == wid), None) if wid else None
+    if not w:
+        send("Формат: /unwatch номер\nНомера смотри в /watch.")
+        return
+    state["watches"].remove(w)
+    send(f"Наблюдение #{wid} удалено.")
+
+
+def notify_watches(state, items, val, drops):
+    """Новые и подешевевшие лоты по наблюдениям. Возвращает id лотов, о которых уже сообщили."""
+    announced = set()
+    for w in state["watches"]:
+        seen = set(w["seen"])
+        hits, dropped = [], []
+        for lot in items:
+            if not watch_match(lot, w):
+                continue
+            if lot["id"] not in seen:
+                hits.append(lot)
+            elif lot["id"] in drops:
+                dropped.append(lot)
+        if hits:
+            hits.sort(key=lambda lot: lot["price"])
+            send_blocks(
+                f"{watch_title(w)}\nНовых лотов: {len(hits)}",
+                [lot_block(lot, evaluate(lot, val)) for lot in hits[:WATCH_SHOW]],
+            )
+            announced.update(lot["id"] for lot in hits)
+        if dropped:
+            dropped.sort(key=lambda lot: lot["price"])
+            blocks = []
+            for lot in dropped[:WATCH_SHOW]:
+                old, new = drops[lot["id"]]
+                blocks.append(
+                    lot_block(lot, evaluate(lot, val), head_extra=f"было {fmt_price(old)} ₽ ({fmt_score(new / old - 1)})")
+                )
+                announced.add(lot["id"])
+            send_blocks(f"{watch_title(w)}\nЦена упала: {len(dropped)}", blocks)
+        w["seen"] = (w["seen"] + [lot["id"] for lot in hits])[-500:]
+    return announced
+
+
+def notify_drops(drops, items, matching_ids, val, announced):
+    """Лоты в твоём диапазоне цен, которые подешевели и стали выгодными."""
+    rows = []
+    for lot in items:
+        d = drops.get(lot["id"])
+        if not d or lot["id"] in announced or lot["id"] not in matching_ids:
+            continue
+        ev = evaluate(lot, val)
+        if is_deal(ev):
+            rows.append((ev["profit"], lot, ev, d))
+    if not rows:
+        return
+    rows.sort(key=lambda r: r[0], reverse=True)
+    blocks = [
+        lot_block(lot, ev, head_extra=f"было {fmt_price(d[0])} ₽ ({fmt_score(d[1] / d[0] - 1)})")
+        for _, lot, ev, d in rows[:10]
+    ]
+    send_blocks(f"<b>Цена упала и стало выгодно: {len(rows)}</b>", blocks)
+
+
+def remind_stale(state, val, now):
+    """Напоминает о непроданных аккаунтах из учёта, которые лежат давно."""
+    sent = 0
+    for r in state["ledger"]:
+        if sent >= 3:
+            break
+        if r["sold"] is not None:
+            continue
+        days = (now - r["ts"]) / 86400
+        if days < STALE_DAYS or now - r.get("rem", 0) < STALE_EVERY:
+            continue
+        note = html.escape(r["note"]) if r["note"] else "без заметки"
+        msg = f"<b>Залежался #{r['id']}</b> · куплен за {fmt_price(r['cost'])} ₽ · {int(days)} дн\n{note}"
+        f = lot_features({"desc": r["note"], "server": ""}) if r["note"] else None
+        res = val.value(f) if f and recognized(f) else None
+        if res:
+            resale = res["fair"] * SELL_DISCOUNT
+            net = resale * (1 - FEE_PERCENT / 100)
+            msg += f"\nСейчас по рынку ≈ {fmt_price(res['fair'])} ₽ (аналогов {res['n']})"
+            if net < r["cost"]:
+                msg += "\nПосле комиссии выходит ниже цены покупки. Подумай о снижении цены."
+            else:
+                msg += f"\nПродажа за ≈ {fmt_price(resale)} ₽ даст ≈ {fmt_signed(net - r['cost'])} ₽ прибыли."
+        else:
+            msg += "\nПересмотри цену и проверь, что лот ещё выставлен."
+        send(msg)
+        r["rem"] = int(now)
+        sent += 1
+
+
+# ======================= /price =======================
+REGION_NAMES = {"e": "Европа", "a": "Азия", "m": "Америка", "t": "TW/HK/MO"}
+NUM_KEYWORDS = {"ивент", "стандарт", "примогемы", "примо", "молитвы", "молитв", "ранг", "ar", "ар"}
+PRICE_HELP = (
+    "Формат: /price ранг 50 европа Арлекино Нахида ивент 59 стандарт 130 примо 21000\n"
+    "Перечисли ранг, регион, персонажей и оружие, молитвы и примогемы. Что не знаешь, можно пропустить."
+)
+
+
+def handle_price(args, state, now):
+    if need_legends():
+        return
+    if not args:
+        send(PRICE_HELP)
+        return
+    text = " ".join(args)
+    text = re.sub(r"(?i)(?<![а-яa-z0-9])ранг(?![а-яa-z0-9])", "AR", text)
+    text = re.sub(r"(?i)молитв\w*\s+(\d+)\s+(\d+)", r"Ивент \1 Стандарт \2", text)
+    text = re.sub(r"(?i)(?<![а-яa-z0-9])примо(?![а-яa-z0-9])", "Примогемы", text)
+    if extract_ar(text) is None:  # число без слов считается рангом
+        toks = text.split()
+        for i, t in enumerate(toks):
+            prev = norm(toks[i - 1]) if i else ""
+            nxt = norm(toks[i + 1]) if i + 1 < len(toks) else ""
+            if t.isdigit() and len(t) <= 2 and prev not in NUM_KEYWORDS and not nxt.startswith(("молит", "примо")):
+                text += f" AR {t}"
+                break
+    f = lot_features({"desc": text, "server": ""})
+    if not recognized(f):
+        send("Не распознал аккаунт.\n" + PRICE_HELP)
+        return
+    parts = []
+    if f["a"] is not None:
+        parts.append(f"<b>AR {f['a']}</b>")
+    if f["r"] != "?":
+        parts.append(REGION_NAMES[f["r"]])
+    if f["e"]:
+        parts.append(f"ивент {f['e']}")
+    if f["s"]:
+        parts.append(f"станд {f['s']}")
+    if f["we"] or f["ws"]:
+        parts.append(f"молитв {f['we']}+{f['ws']}")
+    if f["pg"]:
+        parts.append(f"примо {fmt_price(f['pg'])}")
+    head = "<b>Оценка аккаунта</b>\n" + " · ".join(parts)
+    val = Valuer(state["lots"], now)
+    res = val.value(f)
+    if not res:
+        send(
+            f"{head}\nМало похожих лотов для оценки (в базе {val.size}). "
+            "Добавь больше деталей или попробуй позже, когда накопится история."
+        )
+        return
+    fair = res["fair"]
+    lives_all = [c[3] for c in res["analogs"] if c[3] is not None]
+    lives_cheap = [c[3] for c in res["analogs"] if c[3] is not None and c[1] <= fair]
+    lives_dear = [c[3] for c in res["analogs"] if c[3] is not None and c[1] > fair]
+
+    def when(lst):
+        return f"за ≈{fmt_dur(median(lst))}" if len(lst) >= 2 else "—"
+
+    rows = [("Быстро", res["q25"], when(lives_cheap)), ("Рыночно", fair, when(lives_all)), ("Дорого", res["q75"], when(lives_dear))]
+    table = "\n".join(
+        f"{name:<8}{fmt_price(p):>6} ₽ → {fmt_price(net_of_fee(p)):>6} ₽  {tm}" for name, p, tm in rows
+    )
+    lines = [
+        head,
+        f"Рынок ≈ {fmt_price(fair)} ₽ по {res['n']} аналогам" + (" (приблизительно, близких мало)" if res["low"] else ""),
+        f"<pre>цена → после комиссии {FEE_PERCENT}%\n{table}</pre>",
+    ]
+    active = sorted((c for c in res["analogs"] if not c[2]), key=lambda c: c[1])[:5]
+    if active:
+        lines.append("<b>Похожие лоты сейчас</b>")
+        for c in active:
+            ar = f"AR {c[5]} · " if c[5] is not None else ""
+            lines.append(
+                f'<a href="https://funpay.com/lots/offer?id={c[4]}">{fmt_price(c[1])} ₽</a> · {ar}ивент {c[6]} · станд {c[7]}'
+            )
+    send("\n".join(lines))
 
 
 # ======================= /stats =======================
 def handle_stats(state, now):
     lots = state["lots"]
     since = state.get("since") or now
-    gone = [r for r in lots.values() if r.get("g") and now - r["g"] <= STATS_DAYS * 86400]
+    gone_items = [(k, r) for k, r in lots.items() if r.get("g") and now - r["g"] <= STATS_DAYS * 86400]
+    gone = [r for _, r in gone_items]
     active = sum(1 for r in lots.values() if not r.get("g"))
     head = f"<b>Статистика спроса</b>\nСлежу с {fmt_date(since)}, на странице сейчас: {active}"
     if not gone:
@@ -830,16 +1205,17 @@ def handle_stats(state, now):
         if by_ar.get(b):
             rows.append(row(f"AR {b}", by_ar[b]))
 
-    model = market_model(lots, now)
+    val = Valuer(lots, now)
     bands = {"дешевле −20%": [], "около рынка": [], "дороже +20%": []}
-    if model:
-        for r in gone:
-            w = weight(r["e"], r["s"])
-            if w <= 0:
-                continue
-            score = r["p"] / (model[ar_bucket(r.get("a"))][0] * w) - 1
-            key = "дешевле −20%" if score <= -DEAL_DROP else "дороже +20%" if score >= DEAL_DROP else "около рынка"
-            bands[key].append(r)
+    for lid, r in gone_items[-400:]:
+        if r.get("v") != REC_V or r.get("h"):
+            continue
+        res = val.value(rec_features(r), exclude=lid)
+        if not res or res["low"]:
+            continue
+        score = r["p"] / res["fair"] - 1
+        key = "дешевле −20%" if score <= -DEAL_DROP else "дороже +20%" if score >= DEAL_DROP else "около рынка"
+        bands[key].append(r)
     body = "<pre>" + "\n".join(rows) + "</pre>"
     if any(bands.values()):
         rows2 = [f"{'Цена к рынку':<14}{'шт':>4}  {'жизнь':<9}{'цена':>8}"]
@@ -957,10 +1333,17 @@ def cmd_profit(state, now):
     if stock:
         lines.append("")
         lines.append("<b>В наличии</b>")
+        val = Valuer(state["lots"], now)
         for r in stock[-10:]:
             days = int((now - r["ts"]) // 86400)
             note = html.escape(r["note"]) if r["note"] else "без заметки"
-            lines.append(f"#{r['id']} · {fmt_price(r['cost'])} ₽ · {note} · {days} дн")
+            mkt = ""
+            if r["note"]:
+                f = lot_features({"desc": r["note"], "server": ""})
+                res = val.value(f) if recognized(f) else None
+                if res:
+                    mkt = f" · рынок ≈ {fmt_price(res['fair'])} ₽"
+            lines.append(f"#{r['id']} · {fmt_price(r['cost'])} ₽ · {note} · {days} дн{mkt}")
     if sold:
         lines.append("")
         lines.append("<b>Последние продажи</b>")
@@ -1220,7 +1603,10 @@ HELP = (
     "/list — список лотов в диапазоне цен\n"
     "/find слово ранг — поиск по названию, например: /find Арлекино 50\n"
     "/best — лоты по цене за легендарку\n"
-    "/deals — оценка выгоды относительно рынка\n"
+    "/deals — выгодные лоты с прогнозом прибыли\n"
+    "/watch слова ранг цена — наблюдение, например: /watch Арлекино 50 до 800\n"
+    "/unwatch 1 — удалить наблюдение\n"
+    "/price ранг 50 европа Арлекино … — оценка и цена продажи аккаунта\n"
     "/stats — статистика спроса\n"
     "/top — топ игр и сервисов для заработка (/top 20, /top слово, /top категории)\n"
     "/profit — учёт прибыли\n"
@@ -1229,11 +1615,11 @@ HELP = (
     "/del 3 — удалить запись\n\n"
     "<b>Фильтры для /best и /deals</b>\n"
     "регион (европа, азия, америка, tw), ранг (40+, 50, 40-55), "
-    "цена (цена до 3000, цена 500-3000), надёжные — в любом порядке.\n"
-    "Пример: /deals европа 40+ цена до 3000 надёжные"
+    "цена (до 3000, от 500, цена 500-3000), надёжные, прибыль 300 — в любом порядке.\n"
+    "Пример: /deals европа 40+ до 3000 надёжные прибыль 300"
 )
 
-REMOTE = {"/list", "/find", "/best", "/deals"}  # этим командам нужна свежая страница FunPay
+REMOTE = {"/list", "/find", "/best", "/deals", "/watch"}  # этим командам нужна свежая страница FunPay
 
 
 def cmd_name(text):
@@ -1254,11 +1640,15 @@ def handle_local(text, state, now, model_cache):
         handle_stats(state, now)
     elif cmd == "/top":
         handle_top(args, state)
+    elif cmd == "/price":
+        handle_price(args, state, now)
+    elif cmd == "/unwatch":
+        handle_unwatch(args, state)
     else:
         send(HELP)
 
 
-def handle_remote(text, matching, items, state, now, model):
+def handle_remote(text, matching, items, state, now, val):
     cmd, args = cmd_name(text), text.split()[1:]
     if cmd == "/list":
         if not matching:
@@ -1294,7 +1684,9 @@ def handle_remote(text, matching, items, state, now, model):
     elif cmd == "/best":
         handle_best(args, items)
     elif cmd == "/deals":
-        handle_deals(args, items, state, now, model)
+        handle_deals(args, items, state, now, val)
+    elif cmd == "/watch":
+        handle_watch(args, items, state, now, val)
 
 
 # ======================= СОСТОЯНИЕ =======================
@@ -1302,7 +1694,7 @@ def default_state():
     return {
         "seen": [], "offset": 0, "last_check": 0, "err_sent": 0,
         "lots": {}, "ledger": [], "mk": {}, "since": 0, "cmds": "",
-        "mkt": {"ts": 0, "cats": {}, "pause": 0},
+        "mkt": {"ts": 0, "cats": {}, "pause": 0}, "watches": [],
     }
 
 
@@ -1324,29 +1716,17 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
 
 
-def send_new_lots(new, model):
-    evals = {i["id"]: lot_eval(i, model) for i in new}
-
-    def is_deal(i):
-        ev = evals[i["id"]]
-        return bool(ev) and ev["score"] <= -DEAL_DROP
-
-    deals = sorted((i for i in new if is_deal(i)), key=lambda i: evals[i["id"]]["score"])
-    rest = sorted((i for i in new if not is_deal(i)), key=lambda i: i["price"])
+def send_new_lots(new, val):
+    evs = {i["id"]: evaluate(i, val) for i in new}
+    deals = sorted((i for i in new if is_deal(evs[i["id"]])), key=lambda i: evs[i["id"]]["profit"], reverse=True)
+    rest = sorted((i for i in new if not is_deal(evs[i["id"]])), key=lambda i: i["price"])
     ordered = deals + rest
     header = f"<b>Новые лоты: {len(new)}</b>"
     if deals:
         header += f" · выгодных: {len(deals)}"
     if len(ordered) > NEW_SHOW:
         header += f"\nпоказаны {NEW_SHOW} из {len(ordered)}"
-    blocks = []
-    for i in ordered[:NEW_SHOW]:
-        ev = evals[i["id"]]
-        if ev:
-            blocks.append(lot_block(i, ev["e"], ev["s"], ev["score"], ev["fair"]))
-        else:
-            blocks.append(lot_block(i))
-    send_blocks(header, blocks)
+    send_blocks(header, [lot_block(i, evs[i["id"]]) for i in ordered[:NEW_SHOW]])
 
 
 def main():
@@ -1393,27 +1773,40 @@ def main():
             return
         state["err_sent"] = 0
 
-        track(state, items, now)
-        model = market_model(state["lots"], now)
-        snapshot_market(state, model, now)
+        drops = track(state, items, now)
+        val = Valuer(state["lots"], now)
         matching = [i for i in items if MIN_P <= i["price"] <= MAX_P]
 
         for text in remote:
-            handle_remote(text, matching, items, state, now, model)
+            handle_remote(text, matching, items, state, now, val)
 
         if due:
             seen_set = set(state["seen"])
             new = [i for i in matching if i["id"] not in seen_set]
+            announced = set()
+            if not first_run:
+                try:  # наблюдения /watch: новые и подешевевшие лоты
+                    announced = notify_watches(state, items, val, drops)
+                except Exception as e:
+                    print(f"Наблюдения: {type(e).__name__}: {e}")
             if first_run:
                 send_list(
                     f"<b>Мониторинг запущен</b>\n{len(matching)} лотов · {price_range()}\nпо возрастанию цены\n",
                     matching,
                 )
             elif new:
-                send_new_lots(new, model)
+                fresh = [i for i in new if i["id"] not in announced]  # о лотах из наблюдений уже написали
+                if fresh:
+                    send_new_lots(fresh, val)
             state["seen"] = (state["seen"] + [i["id"] for i in new])[-5000:]
             state["last_check"] = now
             print(f"Всего на странице: {len(items)}, подходит: {len(matching)}, новых: {len(new)}")
+            if not first_run:
+                try:  # подешевевшие лоты и напоминания о залежавшихся
+                    notify_drops(drops, items, {i["id"] for i in matching}, val, announced)
+                    remind_stale(state, val, now)
+                except Exception as e:
+                    print(f"Уведомления: {type(e).__name__}: {e}")
             try:
                 crawl_market(state, now)
             except Exception as e:  # обход рынка не должен ломать основную работу
